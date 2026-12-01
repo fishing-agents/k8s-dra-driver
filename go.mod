@@ -8,7 +8,7 @@ require (
 	github.com/NVIDIA/go-nvml v0.13.0-1
 	github.com/NVIDIA/k8s-dra-driver-gpu v0.0.0-20260304152636-db70fc24dd3f
 	github.com/NVIDIA/nvidia-container-toolkit v1.18.2
-	github.com/fishing-agents/dra-lib v0.0.0-20261201014942-4d9b0c9b075a
+	github.com/fishing-agents/dra-lib v0.0.0-20261201015015-ed154a8a5c49
 	github.com/google/uuid v1.6.0
 	github.com/sirupsen/logrus v1.9.4
 	github.com/spf13/pflag v1.0.10
