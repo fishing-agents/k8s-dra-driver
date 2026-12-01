@@ -69,10 +69,9 @@ type DeviceState struct {
 	// when announcing one ResourceSlice per physical GPU).
 	perGPUAllocatable PerGPUMinorAllocatableDevices
 
-	nvdevlib          *deviceLib
-	checkpointPath    string
-	checkpointDecoder runtime.Decoder
-	checkpointEncoder runtime.Encoder
+	nvdevlib       *deviceLib
+	checkpointPath string
+	checkpoints    checkpointStore
 
 	// Checkpoint read/write lock, file-based for multi-process synchronization.
 	cplock *flock.Flock
@@ -155,7 +154,10 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		}
 	}
 
-	checkpointDecoder, checkpointEncoder := checkpointSerializer()
+	checkpoints, err := newCheckpointStore(config.DriverPluginPath())
+	if err != nil {
+		return nil, err
+	}
 	cpLockPath := filepath.Join(config.DriverPluginPath(), "cp.lock")
 
 	state := &DeviceState{
@@ -169,8 +171,7 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		config:            config,
 		nvdevlib:          nvdevlib,
 		checkpointPath:    filepath.Join(config.DriverPluginPath(), DriverPluginCheckpointFileBasename),
-		checkpointDecoder: checkpointDecoder,
-		checkpointEncoder: checkpointEncoder,
+		checkpoints:       checkpoints,
 		cplock:            flock.NewFlock(cpLockPath),
 	}
 	state.checkpointCleanupManager = NewCheckpointCleanupManager(state, config.clientsets.Resource)
@@ -180,9 +181,6 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		return nil, fmt.Errorf("read node boot id: %w", err)
 	}
 
-	if err := state.migrateLegacyCheckpoint(ctx); err != nil {
-		return nil, fmt.Errorf("unable to migrate legacy checkpoint: %w", err)
-	}
 	if err := state.initCheckpoint(ctx, currentBootID); err != nil {
 		return nil, err
 	}
@@ -581,7 +579,7 @@ func (s *DeviceState) createCheckpoint(ctx context.Context, cp *CheckpointState)
 	}
 	defer release()
 	klog.V(7).Info("acquired cplock (createCheckpoint)")
-	err = writeCheckpoint(s.checkpointPath, s.checkpointEncoder, checkpointStateToAPI(cp))
+	err = s.checkpoints.Write(checkpointStateToAPI(cp))
 	klog.V(7).Info("create cp: done")
 	return err
 }
@@ -595,7 +593,7 @@ func (s *DeviceState) getCheckpoint(ctx context.Context) (*CheckpointState, erro
 	defer release()
 	klog.V(7).Info("acquired cplock (getCheckpoint)")
 
-	checkpoint, err := readCheckpoint(s.checkpointPath, s.checkpointDecoder)
+	checkpoint, err := s.checkpoints.Read()
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +618,7 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 	defer release()
 	klog.V(7).Info("acquired cplock (updateCheckpoint)")
 
-	checkpoint, err := readCheckpoint(s.checkpointPath, s.checkpointDecoder)
+	checkpoint, err := s.checkpoints.Read()
 	if err != nil {
 		return fmt.Errorf("updateCheckpoint: unable to get checkpoint: %w", err)
 	}
@@ -630,7 +628,7 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 	cp := checkpointStateFromAPI(checkpoint)
 	mutate(cp)
 
-	err = writeCheckpoint(s.checkpointPath, s.checkpointEncoder, checkpointStateToAPI(cp))
+	err = s.checkpoints.Write(checkpointStateToAPI(cp))
 	if err != nil {
 		return fmt.Errorf("unable to create checkpoint: %w", err)
 	}

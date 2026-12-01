@@ -38,12 +38,12 @@ const (
 
 func newTestDeviceState(t *testing.T) *DeviceState {
 	dir := t.TempDir()
-	decoder, encoder := checkpointSerializer()
+	checkpoints, err := newCheckpointStore(dir)
+	require.NoError(t, err)
 	return &DeviceState{
-		checkpointPath:    filepath.Join(dir, DriverPluginCheckpointFileBasename),
-		checkpointDecoder: decoder,
-		checkpointEncoder: encoder,
-		cplock:            flock.NewFlock(filepath.Join(dir, "cp.lock")),
+		checkpointPath: filepath.Join(dir, DriverPluginCheckpointFileBasename),
+		checkpoints:    checkpoints,
+		cplock:         flock.NewFlock(filepath.Join(dir, "cp.lock")),
 	}
 }
 

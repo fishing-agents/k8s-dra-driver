@@ -17,17 +17,15 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
-
-	checkpointapi "github.com/Project-HAMi/k8s-dra-driver/internal/api/checkpoint"
 )
 
 // fixtureCheckpointState is the content of testdata/legacy-checkpoint.json,
@@ -75,92 +73,48 @@ func fixtureCheckpointStateV1() *CheckpointState {
 	return &CheckpointState{PreparedClaims: PreparedClaimsByUID{"claim-uid-1": claim}}
 }
 
-func TestReadWriteCheckpointRoundtrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DriverPluginCheckpointFileBasename)
-	decoder, encoder := checkpointSerializer()
+func TestCheckpointRoundtrip(t *testing.T) {
+	s := newTestDeviceState(t)
+	ctx := context.Background()
 
-	checkpoint, err := readCheckpoint(path, decoder)
+	got, err := s.getCheckpoint(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, new(checkpointapi.Checkpoint), checkpoint)
-	assert.Equal(t, newCheckpointState(), checkpointStateFromAPI(checkpoint))
+	assert.Equal(t, newCheckpointState(), got)
 
-	want := fixtureCheckpointState()
-	require.NoError(t, writeCheckpoint(path, encoder, checkpointStateToAPI(want)))
-	checkpoint, err = readCheckpoint(path, decoder)
+	require.NoError(t, s.createCheckpoint(ctx, fixtureCheckpointState()))
+	got, err = s.getCheckpoint(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, want, checkpointStateFromAPI(checkpoint))
-
-	require.NoError(t, writeCheckpoint(path, encoder, checkpointStateToAPI(newCheckpointState())))
-	checkpoint, err = readCheckpoint(path, decoder)
-	require.NoError(t, err)
-	assert.Equal(t, newCheckpointState(), checkpointStateFromAPI(checkpoint))
+	assert.Equal(t, fixtureCheckpointState(), got)
 }
 
-func TestReadCheckpointCorrupt(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DriverPluginCheckpointFileBasename)
-	require.NoError(t, os.WriteFile(path, []byte(`{"apiVersion":"checkpoint.internal.nvidia.project-hami.io/v1","kind":"Checkpoint","preparedClaims":`), 0o600))
-	decoder, _ := checkpointSerializer()
-	_, err := readCheckpoint(path, decoder)
-	assert.Error(t, err)
-}
-
-func TestMigrateLegacyCheckpoint(t *testing.T) {
-	for _, tc := range []struct {
-		fixture string
-		want    *CheckpointState
-	}{
-		{"testdata/legacy-checkpoint.json", fixtureCheckpointState()},
-		{"testdata/legacy-checkpoint-v1.json", fixtureCheckpointStateV1()},
+// TestLegacyCheckpointMigrates checks that checkpoints written by the kubelet
+// checkpointmanager-based driver are migrated (support removed in HAMi 2.13).
+func TestLegacyCheckpointMigrates(t *testing.T) {
+	for fixture, want := range map[string]*CheckpointState{
+		"testdata/legacy-checkpoint.json":    fixtureCheckpointState(),
+		"testdata/legacy-checkpoint-v1.json": fixtureCheckpointStateV1(),
 	} {
-		t.Run(filepath.Base(tc.fixture), func(t *testing.T) {
-			legacy, err := os.ReadFile(tc.fixture)
+		t.Run(filepath.Base(fixture), func(t *testing.T) {
+			legacy, err := os.ReadFile(fixture)
 			require.NoError(t, err)
-			path := filepath.Join(t.TempDir(), DriverPluginCheckpointFileBasename)
-			require.NoError(t, os.WriteFile(path, legacy, 0o600))
-			decoder, encoder := checkpointSerializer()
+			s := newTestDeviceState(t)
+			ctx := context.Background()
+			require.NoError(t, os.WriteFile(s.checkpointPath, legacy, 0o600))
 
-			require.NoError(t, migrateLegacyCheckpoint(path, encoder))
-			migrated, err := os.ReadFile(path)
+			got, err := s.getCheckpoint(ctx)
 			require.NoError(t, err)
-			assert.Contains(t, string(migrated), `"apiVersion": "checkpoint.internal.nvidia.project-hami.io/v1"`)
-			assert.Contains(t, string(migrated), `"kind": "Checkpoint"`)
-			assert.NotContains(t, string(migrated), `"checksum"`)
-			checkpoint, err := readCheckpoint(path, decoder)
+			assert.Equal(t, want, got)
+			migrated, err := os.ReadFile(s.checkpointPath)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, checkpointStateFromAPI(checkpoint))
+			assert.Contains(t, string(migrated), `"apiVersion":"checkpoint.internal.project-hami.io/v1"`)
+			assert.Contains(t, string(migrated), `"driverName":"hami-core-gpu.project-hami.io"`)
 
-			// Second run: the file is in the new format and is left untouched.
-			require.NoError(t, migrateLegacyCheckpoint(path, encoder))
-			again, err := os.ReadFile(path)
+			got, err = s.getCheckpoint(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+			again, err := os.ReadFile(s.checkpointPath)
 			require.NoError(t, err)
 			assert.Equal(t, migrated, again)
-			checkpoint, err = readCheckpoint(path, decoder)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, checkpointStateFromAPI(checkpoint))
 		})
 	}
-}
-
-func TestMigrateLegacyCheckpointBadChecksum(t *testing.T) {
-	legacy, err := os.ReadFile("testdata/legacy-checkpoint.json")
-	require.NoError(t, err)
-	// Tamper with the V2 section only; the V1 checksum still matches.
-	tampered := []byte(strings.Replace(string(legacy), `"nodeBootID":"boot-id-1"`, `"nodeBootID":"boot-id-2"`, 1))
-	require.NotEqual(t, legacy, tampered)
-	path := filepath.Join(t.TempDir(), DriverPluginCheckpointFileBasename)
-	require.NoError(t, os.WriteFile(path, tampered, 0o600))
-	_, encoder := checkpointSerializer()
-
-	assert.Error(t, migrateLegacyCheckpoint(path, encoder))
-	after, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Equal(t, tampered, after, "a corrupt legacy checkpoint must not be overwritten")
-}
-
-func TestMigrateLegacyCheckpointMissingFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DriverPluginCheckpointFileBasename)
-	_, encoder := checkpointSerializer()
-	require.NoError(t, migrateLegacyCheckpoint(path, encoder))
-	_, err := os.Stat(path)
-	assert.True(t, os.IsNotExist(err))
 }

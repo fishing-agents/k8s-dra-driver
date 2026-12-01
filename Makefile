@@ -81,28 +81,6 @@ check: golangci-lint
 golangci-lint:
 	golangci-lint run ./...
 
-CHECKPOINT_APIS := $(CURDIR)/internal/api/checkpoint $(CURDIR)/internal/api/checkpoint/v1
-
-generate: generate-deepcopy generate-conversion
-
-generate-deepcopy:
-	for api in $(CHECKPOINT_APIS); do \
-		rm -f $${api}/zz_generated.deepcopy.go; \
-		controller-gen \
-			object:headerFile=$(CURDIR)/hack/boilerplate.generatego.txt \
-			paths=$${api}/ \
-			output:object:dir=$${api}; \
-	done
-
-generate-conversion:
-	for api in $(CHECKPOINT_APIS); do \
-		rm -f $${api}/zz_generated.conversion.go; \
-		conversion-gen \
-			--go-header-file=$(CURDIR)/hack/boilerplate.generatego.txt \
-			--output-file=zz_generated.conversion.go \
-			$${api}/; \
-	done
-
 # Generate an image for containerized builds
 # Note: This image is local only
 .PHONY: .image image

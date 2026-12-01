@@ -18,14 +18,32 @@ package main
 
 import (
 	"maps"
+	"path/filepath"
+	"reflect"
 	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 
-	checkpointapi "github.com/Project-HAMi/k8s-dra-driver/internal/api/checkpoint"
+	checkpointapi "github.com/fishing-agents/dra-lib/api/checkpoint"
+	"github.com/fishing-agents/dra-lib/checkpoint"
 )
+
+// checkpointGroup is the API group of the checkpoint shared by the HAMi DRA drivers.
+const checkpointGroup = "checkpoint.internal.project-hami.io"
+
+type checkpointStore interface {
+	Read() (*checkpointapi.Checkpoint, error)
+	Write(*checkpointapi.Checkpoint) error
+}
+
+// newCheckpointStore opens the driver checkpoint in dir. A legacy kubelet
+// checkpointmanager file is migrated on first read; HAMi 2.13 drops that.
+func newCheckpointStore(dir string) (*checkpoint.Store, error) {
+	return checkpoint.NewStore(filepath.Join(dir, DriverPluginCheckpointFileBasename),
+		checkpoint.Options{Group: checkpointGroup, DriverName: DriverName})
+}
 
 type ClaimCheckpointState string
 
@@ -60,13 +78,14 @@ func checkpointStateToAPI(state *CheckpointState) *checkpointapi.Checkpoint {
 	checkpoint := &checkpointapi.Checkpoint{NodeBootID: state.NodeBootID}
 	for _, uid := range slices.Sorted(maps.Keys(state.PreparedClaims)) {
 		pc := state.PreparedClaims[uid]
-		status := pc.Status
 		claim := checkpointapi.PreparedClaim{
 			UID:       types.UID(uid),
 			Name:      pc.Name,
 			Namespace: pc.Namespace,
 			State:     checkpointapi.PrepareState(pc.CheckpointState),
-			Status:    &status,
+		}
+		if status := pc.Status; !reflect.DeepEqual(status, resourceapi.ResourceClaimStatus{}) {
+			claim.Status = &status
 		}
 		if len(pc.PreparedDevices) > 0 {
 			claim.NVIDIA = &checkpointapi.NVIDIAClaim{}
@@ -93,7 +112,7 @@ func preparedDeviceToAPI(pd *PreparedDevice, group int32) checkpointapi.Prepared
 	device := checkpointapi.PreparedDevice{NVIDIA: nvidia}
 	switch {
 	case pd.HAMiGpu != nil:
-		nvidia.Type = checkpointapi.NVIDIADeviceTypeHAMiGPU
+		nvidia.Type = checkpointapi.NVIDIADeviceTypeGPU
 		if pd.HAMiGpu.Info != nil {
 			nvidia.UUID = pd.HAMiGpu.Info.UUID
 		}
@@ -187,9 +206,11 @@ func preparedDeviceFromAPI(device *checkpointapi.PreparedDevice) PreparedDevice 
 	}
 	uuid := device.NVIDIA.UUID
 	switch device.NVIDIA.Type {
-	case checkpointapi.NVIDIADeviceTypeHAMiGPU:
-		return PreparedDevice{HAMiGpu: &PreparedHAMiGpu{Info: &HAMiGpuInfo{GpuInfo{UUID: uuid}}, Device: d}}
 	case checkpointapi.NVIDIADeviceTypeGPU:
+		// A HAMi-core GPU is a whole GPU shared through software limits.
+		if p := device.Partition; p != nil && p.Type == checkpointapi.PartitionTypeSoft {
+			return PreparedDevice{HAMiGpu: &PreparedHAMiGpu{Info: &HAMiGpuInfo{GpuInfo{UUID: uuid}}, Device: d}}
+		}
 		return PreparedDevice{Gpu: &PreparedGpu{Info: &GpuInfo{UUID: uuid}, Device: d}}
 	case checkpointapi.NVIDIADeviceTypeMIG:
 		mig := &PreparedMigDevice{Device: d}
